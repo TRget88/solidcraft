@@ -305,6 +305,21 @@ impl NewerDrawing {
         self.parts.keys().map(String::as_str)
     }
 
+    /// Whether `other` keeps aside the same as this, by value. The unread fields match by key and
+    /// value, the unread records by list, place and value, and the container parts by name and
+    /// bytes. The text each field or record came in is left out, so the same value spaced another
+    /// way is the same. The format, the names of what was kept and the ids it holds follow from
+    /// these and the drawing, so they are left out too.
+    pub fn keeps_the_same(&self, other: &Self) -> bool {
+        fn same<K: PartialEq>(a: &[(K, Retained)], b: &[(K, Retained)]) -> bool {
+            a.len() == b.len() && a.iter().zip(b).all(|((x, a), (y, b))| x == y && a.value == b.value)
+        }
+        same(&self.fields, &other.fields)
+            && self.elements.len() == other.elements.len()
+            && self.elements.iter().zip(&other.elements).all(|((x, a), (y, b))| x == y && a.original == b.original && same(&a.held, &b.held))
+            && self.parts == other.parts
+    }
+
     pub(super) fn saved_record(&self, mut value: Value) -> Result<SavedValue<'_>> {
         let mut revisions = value.get_mut("revisions").map(Value::take).unwrap_or_else(|| serde_json::json!({"rows": []}));
         let mut saved_revisions = BTreeMap::new();

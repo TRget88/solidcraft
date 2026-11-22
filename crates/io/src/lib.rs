@@ -54,6 +54,7 @@ pub use design::has_design_provenance;
 pub use design::has_form_recovery_draft;
 pub use design::is_design_container;
 pub use design::large_file_text;
+pub use design::mesh_part_bytes;
 pub use design::read_container_bytes;
 pub use design::read_design_file;
 pub use design::read_design_file_once;
@@ -2292,6 +2293,20 @@ pub fn read_design(bytes: &[u8]) -> Result<Document> {
 /// opening a big file the user picked is never refused for its size.
 pub fn read_imported_design(bytes: &[u8]) -> Result<Document> {
     limits::reading_back(|| read_design(bytes))
+}
+
+/// The format a design file says it is in (`solidcraft/61`), before any upgrade. [`read_design`]
+/// brings an older file up to this build's format, so the number it had is read here. A file that
+/// names no format is format 1, and one that names it twice is in the last, as reading takes it.
+pub fn design_format(bytes: &[u8]) -> Result<String> {
+    let invalid = |e: serde_json::Error| IoError::Invalid(format!("design file: {e}"));
+    let part = if is_design_container(bytes) { Some(design::document_part(bytes)?) } else { None };
+    // Each top-level key with its value's text, unread. A later value of a key replaces an earlier
+    // one, as it does when the design is read.
+    let keys: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
+        serde_json::from_slice(part.as_deref().unwrap_or(bytes)).map_err(invalid)?;
+    let format: Option<String> = keys.get("format").map(|raw| serde_json::from_str(raw.get())).transpose().map_err(invalid)?;
+    Ok(format.unwrap_or_else(|| solidcraft_doc::format::format_string(1)))
 }
 
 /// What a refused JSON save says, so a caller can offer a container instead.
