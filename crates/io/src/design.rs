@@ -1512,8 +1512,8 @@ fn hydrate_newer<R: Read + Seek>(
     // A blob a typed record uses comes back from that record. Others are kept only when a string in
     // what is kept or in a feature this build couldn't read is their name. One walk finds them all,
     // where a walk for each part took minutes on a file of thousands of parts and a large feature.
-    let names = reader.part_names();
-    let mut unused_blobs: HashSet<&str> = names.iter().map(String::as_str).filter(|name| name.starts_with("blobs/")).collect();
+    let names = reader.indexed_part_names();
+    let mut unused_blobs: HashSet<&str> = names.iter().map(|(name, _)| name.as_str()).filter(|name| name.starts_with("blobs/")).collect();
     let mut used = |text: &str| {
         unused_blobs.remove(text);
     };
@@ -1523,13 +1523,22 @@ fn hydrate_newer<R: Read + Seek>(
             solidcraft_format::newer::strings_in(&raw.0, &mut used);
         }
     }
-    for name in &names {
+    // Each kept part is read at its place in the container. Looking up a name stored as bytes that
+    // are not UTF-8 decodes the names before it one by one, so reading thousands of such parts by
+    // name took seconds. A part that does not read is looked up by its name after all, for the
+    // error that names it.
+    for (name, index) in &names {
         let ours = matches!(name.as_str(), "document.json" | "container.json" | FORM_DRAFT_ENTRY)
             || name.starts_with("cache/")
             || name.starts_with("drawings/")
             || plugin_part(name).is_some();
         if !ours && !unused_blobs.contains(name.as_str()) {
-            file.parts.push((name.clone(), reader.limited_part(name, part_limit(name))?.into()));
+            let limit = part_limit(name);
+            let bytes = match reader.limited_part_at(*index, limit) {
+                Ok(bytes) => bytes,
+                Err(_) => reader.limited_part(name, limit)?,
+            };
+            file.parts.push((name.clone(), bytes.into()));
         }
     }
     // Looking counts against what a design may expand to only once: the reads below are the real ones.
@@ -4817,6 +4826,59 @@ mod tests {
         let named: BTreeSet<&str> =
             blobs.iter().enumerate().filter(|(i, _)| i % 3 == 0 || i % 5 == 0 || [4, 7, 8].contains(i)).map(|(_, blob)| blob.as_str()).collect();
         assert_eq!(kept, named);
+    }
+
+    /// The container with each `~` in its parts' names stored as byte 0x80, in the directory and in
+    /// each part's own header. Such a name is not UTF-8, so it reads as code page 437 (`Ç`).
+    fn with_names_not_utf8(mut bytes: Vec<u8>) -> Vec<u8> {
+        let u16_at = |bytes: &[u8], at: usize| usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+        let u32_at = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let end = bytes.len() - 22;
+        assert_eq!(&bytes[end..end + 4], b"PK\x05\x06");
+        let mut at = u32_at(&bytes, end + 16);
+        for _ in 0..u16_at(&bytes, end + 10) {
+            let length = u16_at(&bytes, at + 28);
+            for start in [at + 46, u32_at(&bytes, at + 42) + 30] {
+                bytes[start..start + length].iter_mut().filter(|byte| **byte == b'~').for_each(|byte| *byte = 0x80);
+            }
+            at += 46 + length + u16_at(&bytes, at + 30) + u16_at(&bytes, at + 32);
+        }
+        bytes
+    }
+
+    /// A newer build's container keeps parts whose names are stored as bytes that are not UTF-8 as
+    /// it keeps the others. A blob is kept when a kept string is the name it reads as, any other
+    /// part always, each with its bytes. Looking up such a name decodes every name before it, so
+    /// reading each kept part by name made this file take seconds to open.
+    #[test]
+    fn a_newer_builds_container_keeps_parts_whose_names_are_not_utf8() {
+        let mut entries = parts(&write_design_container(&document()).unwrap());
+        let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+        metadata["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
+        // Each `~` is stored as byte 0x80, which reads as `Ç`.
+        let blobs: Vec<String> = (0..3_000).map(|i| format!("blobs/~{i}")).collect();
+        let notes: Vec<String> = (0..3_000).map(|i| format!("notes/~{i}")).collect();
+        let read_as = |name: &String| name.replace('~', "Ç");
+        // An unread feature names every third blob as it reads. The stored bytes read as UTF-8,
+        // with the byte that isn't UTF-8 replaced, name nothing.
+        let future = json!({
+            "id": 9000,
+            "name": "Lattice1",
+            "type": "gyroid_lattice",
+            "parts": blobs.iter().step_by(3).map(read_as).collect::<Vec<_>>(),
+            "lossy": blobs.iter().skip(1).step_by(3).map(|blob| blob.replace('~', "\u{fffd}")).collect::<Vec<_>>(),
+        });
+        metadata["features"].as_array_mut().unwrap().push(future);
+        entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+        for (i, name) in blobs.iter().chain(&notes).enumerate() {
+            entries.insert(name.clone(), format!("part {i}").into_bytes());
+        }
+
+        let opened = crate::read_design(&with_names_not_utf8(package(&entries))).unwrap();
+        let kept: BTreeMap<String, Vec<u8>> =
+            opened.newer_file.as_ref().unwrap().parts.iter().map(|(name, bytes)| (name.clone(), bytes.to_vec())).collect();
+        let expected: BTreeMap<String, Vec<u8>> = blobs.iter().step_by(3).chain(&notes).map(|name| (read_as(name), entries[name].clone())).collect();
+        assert_eq!(kept, expected);
     }
 
     /// A newer build's import whose records this build cannot read costs that feature, which is
